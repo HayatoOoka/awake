@@ -1,0 +1,246 @@
+#!/bin/zsh
+# awake - Mac のスリープ抑止（caffeinate）を切り替える。
+#
+# 使い方: awake [toggle|on|off|status|auto-start [on|off]|auto-release [on|off]]
+#   toggle        有効なら解除、無効なら有効にする（省略時はこれ。メニューバーのアプリ Awake 用）
+#   on            有効にする（すでに有効なら何もしない）
+#   off           解除する
+#   status        いまの状態を表示する
+#   auto-start    自動で有効にする設定を表示する。on / off を付けると切り替える
+#   auto-release  自動で解除する設定を表示する。on / off を付けると切り替える
+#
+# - 蓋を開けたまま放置したときのスリープを止める。蓋を閉じたときのスリープは止められない。
+# - Claude Code の「動き」は会話の記録（~/.claude/projects 配下の *.jsonl）の更新で見る。
+#   記録は応答や道具の実行のたびに書き足されるので、裏で動くサブエージェントも拾える。
+#   Claude が何もせずに待っているだけの処理（長時間のバックグラウンドのコマンドなど）は見えない。
+# - 自動で有効（既定はオン）: 20 分動き続けたら有効にする。確かめるのはアプリ Awake で、
+#   30 秒おきに ensure を呼ぶ。Awake が起動していない間は働かず、数え直しになる。
+#   「動き続けた」は、記録の更新が 10 分以上とぎれないこと（1 回の道具の実行は最長 10 分かかり、
+#   その間は記録が更新されないため）。とぎれたら数え直す。
+#   手で解除したときは、動きが 30 分止まるまで自動では有効にしない（手の操作を優先する）。
+# - 自動で解除（既定はオン）: 動きが 30 分止まったら解除する。確かめるのは、有効にしたときに
+#   切り離して起動する見張り（_watch）。
+# - PID の記録先は本人しか書けないフォルダに置く（/tmp は他のユーザーも書けるので使わない）。
+# - PATH が最小の環境から呼ばれても動くよう、コマンドはすべて絶対パスで書く。
+# - 更新はリポジトリの install.sh で行う（別ファイルに書いてから置き換えるので、動作中でも安全）。
+#   入れた先のファイルを直接書き換えるときは、先に Awake のアプリと見張り（awake _watch）を止める。
+#   動いている最中に書き換えると、zsh が続きを読み違えることがある。
+
+zmodload zsh/datetime
+
+SELF=${0:A}
+STATEDIR=~/Library/Caches/awake
+PIDFILE=$STATEDIR/pid
+STREAK=$STATEDIR/streak              # 動き続けている時間の記録（開始の時刻と、最後に確かめた時刻）
+NOSTART=$STATEDIR/no-auto-start      # あると、自動で有効にしない
+NORELEASE=$STATEDIR/no-auto-release  # あると、自動で解除しない
+HOLD=$STATEDIR/hold                  # あると、手で解除した直後なので自動で有効にしない
+
+# 自動の値。環境変数は動作確認用で、ふだんは指定しない。
+START_MIN=${AWAKE_START_MIN:-20}                            # 何分動き続けたら有効にするか
+GAP_MIN=${AWAKE_GAP_MIN:-10}                                # 動きが何分とぎれたら数え直すか
+IDLE_MIN=${AWAKE_IDLE_MIN:-30}                             # 動きが何分止まったら解除するか
+CHECK_SEC=${AWAKE_CHECK_SEC:-60}                            # 解除の見張りが何秒おきに確かめるか
+ACTIVITY_DIR=${AWAKE_ACTIVITY_DIR:-$HOME/.claude/projects}  # 会話の記録の置き場
+[[ $START_MIN == <-> ]] || START_MIN=20
+[[ $GAP_MIN == <-> ]] || GAP_MIN=10
+[[ $IDLE_MIN == <-> ]] || IDLE_MIN=30
+[[ $CHECK_SEC == <1-> ]] || CHECK_SEC=60
+
+/bin/mkdir -p -m 700 $STATEDIR || exit 1
+
+# 記録された PID が生きている caffeinate なら、その PID を出力して成功する。
+# 記録がリンクだったり数字でなかったりしたら、信用しない。
+running_pid() {
+  [[ -f $PIDFILE && ! -L $PIDFILE ]] || return 1
+  local pid
+  pid=$(<$PIDFILE)
+  [[ $pid == <-> ]] || return 1
+  [[ "$(/bin/ps -o comm= -p $pid 2>/dev/null)" == /usr/bin/caffeinate ]] || return 1
+  print -r -- $pid
+}
+
+# 結果を標準出力に出し、端末以外（アプリなど）から呼ばれたときは通知も出す。
+# QUIET があれば通知しない（自動で有効にしたときは、アイコンで分かるので知らせない）。
+# 渡すのはこのファイル内の固定の文と、数字だと確かめた値だけ。
+report() {
+  print -r -- "$1"
+  [[ -t 1 || -n $QUIET ]] && return 0
+  /usr/bin/osascript -e "display notification \"$1\" with title \"スリープ抑止\"" >/dev/null 2>&1
+  return 0
+}
+
+# 直近 $1 分のうちに Claude Code が動いたか。
+claude_active() {
+  local -a recent
+  recent=($ACTIVITY_DIR/**/*.jsonl(N.mm-$1))
+  (( $#recent ))
+}
+
+# 動き続けている場合に、その開始の時刻（秒）を出力して成功する。
+# 最後に確かめてから時間がたちすぎた記録（アプリを止めていた・再起動した）は使わない。
+streak_since() {
+  [[ -f $STREAK && ! -L $STREAK ]] || return 1
+  local -a parts
+  parts=(${=$(<$STREAK)})
+  [[ $#parts == 2 && $parts[1] == <-> && $parts[2] == <-> ]] || return 1
+  (( EPOCHSECONDS - parts[2] <= 120 )) || return 1
+  print -r -- $parts[1]
+}
+
+# 解除を見送る理由があるか。有効にした直後も見送る（有効にしてすぐ解除されるのを防ぐため）。
+keep_awake() {
+  local -a fresh
+  fresh=($PIDFILE(N.mm-$IDLE_MIN))
+  (( $#fresh )) && return 0
+  claude_active $IDLE_MIN
+}
+
+# 自動解除の見張り。有効にしたときに切り離して起動され、担当の caffeinate が
+# いなくなる（手で解除された・別のものに替わった）と自分も終わる。
+watch() {
+  local guarded=$1 pid
+  trap '' HUP
+  while true; do
+    /bin/sleep $CHECK_SEC
+    pid=$(running_pid) || return 0
+    [[ $pid == $guarded ]] || return 0
+    [[ -e $NORELEASE ]] && continue
+    keep_awake && continue
+    stop "Claude の動きが ${IDLE_MIN} 分なかったので解除しました"
+    return 0
+  done
+}
+
+start() {
+  local pid
+  /bin/rm -f $HOLD
+  if pid=$(running_pid); then
+    report "すでに有効です"
+    return 0
+  fi
+  # 呼び出し元（アプリ・Claude のセッション）が終わっても残るよう、切り離して起動する。
+  /usr/bin/nohup /usr/bin/caffeinate -is </dev/null >/dev/null 2>&1 &!
+  pid=$!
+  /bin/rm -f $PIDFILE
+  print -r -- $pid > $PIDFILE
+  /bin/sleep 0.2
+  if ! running_pid >/dev/null; then
+    /bin/rm -f $PIDFILE
+    report "有効にできませんでした"
+    return 1
+  fi
+  /usr/bin/nohup $SELF _watch $pid </dev/null >/dev/null 2>&1 &!
+  if [[ -e $NORELEASE ]]; then
+    report "有効にしました（解除するまで有効）"
+  else
+    report "有効にしました（Claude の動きが ${IDLE_MIN} 分止まると自動で解除）"
+  fi
+}
+
+stop() {
+  local pid
+  if pid=$(running_pid); then
+    /bin/kill $pid
+    /bin/rm -f $PIDFILE
+    report "${1:-解除しました}"
+  else
+    /bin/rm -f $PIDFILE
+    report "有効ではありません"
+  fi
+}
+
+# 手で解除する。自動で有効にする設定のときは、すぐ有効に戻されないよう印を残す。
+manual_stop() {
+  stop
+  [[ -e $NOSTART ]] || : >| $HOLD
+}
+
+# アプリ Awake が 30 秒おきに呼ぶ。Claude が START_MIN 分動き続けていて、
+# まだ有効でなければ有効にする。
+ensure() {
+  if [[ -e $NOSTART ]]; then
+    /bin/rm -f $STREAK
+    return 0
+  fi
+  # 動き続けている時間を数える。動きが GAP_MIN 分とぎれたら数え直す。
+  local since=
+  if claude_active $GAP_MIN; then
+    since=$(streak_since) || since=$EPOCHSECONDS
+    print -r -- "$since $EPOCHSECONDS" >| $STREAK
+  else
+    /bin/rm -f $STREAK
+  fi
+  if [[ -e $HOLD ]]; then
+    # 手で解除された。動きが止まるまではそのままにし、止まったら印を外す。
+    claude_active $IDLE_MIN || /bin/rm -f $HOLD
+    return 0
+  fi
+  running_pid >/dev/null && return 0
+  [[ -n $since ]] || return 0
+  (( EPOCHSECONDS - since >= START_MIN * 60 )) || return 0
+  QUIET=1
+  start
+}
+
+show_setting() {
+  if [[ -e $NOSTART ]]; then
+    print -r -- "自動で有効: オフ"
+  elif [[ -e $HOLD ]]; then
+    print -r -- "自動で有効: オン（手で解除したので、Claude の動きが ${IDLE_MIN} 分止まるまで見送り中）"
+  else
+    print -r -- "自動で有効: オン（Claude が ${START_MIN} 分動き続けたら有効にする。アプリ Awake の起動中だけ）"
+  fi
+  if [[ -e $NORELEASE ]]; then
+    print -r -- "自動で解除: オフ（手で解除するまで有効）"
+  else
+    print -r -- "自動で解除: オン（Claude の動きが ${IDLE_MIN} 分止まったら解除）"
+  fi
+}
+
+# 設定の印（ファイル）を on / off で切り替える。印があるときがオフ。
+switch_flag() {
+  case ${2:-} in
+    on)  /bin/rm -f $1 ;;
+    off) : >| $1 ;;
+    "")  ;;
+    *)   print -r -- "on か off を指定してください" >&2; exit 2 ;;
+  esac
+  show_setting
+}
+
+case ${1:-toggle} in
+  on)     start ;;
+  off)    manual_stop ;;
+  toggle) if running_pid >/dev/null; then manual_stop; else start; fi ;;
+  status)
+    if pid=$(running_pid); then
+      print -r -- "有効です（PID $pid）"
+    else
+      print -r -- "有効ではありません"
+    fi
+    show_setting
+    if since=$(streak_since); then
+      print -r -- "Claude の動き: $(( (EPOCHSECONDS - since) / 60 )) 分続いている"
+    elif claude_active $IDLE_MIN; then
+      print -r -- "Claude の動き: 直近 ${IDLE_MIN} 分にあり（続いた時間は数えていない）"
+    else
+      print -r -- "Claude の動き: 直近 ${IDLE_MIN} 分になし"
+    fi
+    ;;
+  auto-start)
+    [[ ${2:-} == on ]] && /bin/rm -f $HOLD
+    switch_flag $NOSTART ${2:-}
+    ;;
+  auto-release) switch_flag $NORELEASE ${2:-} ;;
+  ensure)       ensure ;;
+  _watch)
+    [[ ${2:-} == <-> ]] || exit 2
+    watch $2
+    exit 0
+    ;;
+  *)
+    print -r -- "使い方: awake [toggle|on|off|status|auto-start [on|off]|auto-release [on|off]]" >&2
+    exit 2
+    ;;
+esac
